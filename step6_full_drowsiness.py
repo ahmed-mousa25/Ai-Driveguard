@@ -1,0 +1,963 @@
+"""
+Step 6: Full Drowsiness Detection (Drive Guard)
+===============================================
+Builds on Step 5 (EAR + head pose) and adds:
+  1. MAR            -> yawn detection
+  2. PERCLOS        -> % of time eyes were closed in the last 60 seconds
+  3. Seconds, not frames -> works the same at 15 FPS or 30 FPS
+  4. Calibration    -> once per driver, in a fixed frame + angle, saved as a profile
+  5. Fixes          -> pitch near +-180, a blink inside a long closure
+                       no longer resets the timer
+  6. Head tilt      -> head down, head back, or head on the side (roll)
+  7. Alarm latency  -> prints how fast the beep fired after the rule was met
+
+Run:   python step6_full_drowsiness.py [--driver ID] [--recalibrate]
+Keys:  q = quit    c = calibrate again (overwrites the saved profile)
+
+Calibration happens ONCE per driver (first run = registration): the driver puts
+his face inside the on-screen oval at the right angle, the values are saved in
+profiles/<driver_id>.json, and every later run loads them and starts right away.
+
+Only the main() function needs MediaPipe + a camera. Everything else is plain
+Python/NumPy, so it can be tested without a webcam (see test_step6.py).
+"""
+
+import argparse
+import json
+import os
+import statistics
+import threading
+import time
+import wave
+from collections import deque
+from datetime import datetime
+
+import cv2
+import numpy as np
+
+# =============================================================================
+# SETTINGS (all times are in SECONDS)
+# =============================================================================
+
+# ---- Driver profile: calibration is done ONCE (at registration) and saved ----
+# one JSON file per driver: profiles/<driver_id>.json (next to this script)
+PROFILES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "profiles")
+DEFAULT_DRIVER_ID = "driver_1"
+
+# ---- Calibration position guide ----
+# The driver must sit inside this frame, at this angle. Calibration only counts
+# the seconds where he is in position, so every profile is measured the same way.
+GUIDE_CENTER = (0.5, 0.45)   # where the face center should be (fraction of frame width, height)
+GUIDE_CENTER_TOL = 0.10      # allowed distance from that point (fraction of the frame)
+FACE_MIN_WIDTH = 0.25        # face width / frame width. Smaller = too far from the camera
+FACE_MAX_WIDTH = 0.50        #                           Bigger  = too close
+TARGET_PITCH = 0.0           # degrees. 0 = looking straight at the camera
+PITCH_TOL = 10.0
+ROLL_TOL = 8.0
+YAW_TOL = 12.0
+
+# ---- Calibration ----
+CALIBRATION_SEC = 5.0        # 5 s IN POSITION, eyes open, looking ahead
+CALIBRATION_MAX_FRAME_GAP = 0.2  # a time jump bigger than this (lag) counts as 0.2 s only
+EAR_RATIO = 0.75             # eye "closed" = EAR below 75% of the driver's normal EAR
+DEFAULT_EAR_THRESHOLD = 0.21 # used if calibration fails (not enough face samples)
+MIN_EAR_THRESHOLD = 0.12     # safety limits for the calibrated threshold
+MAX_EAR_THRESHOLD = 0.30
+MIN_CALIBRATION_SAMPLES = 30
+
+# ---- Eyes ----
+EYE_WARNING_SEC = 1.0        # eyes closed 1 s   -> WARNING (no sound)
+EYE_CLOSED_SEC = 2.0         # eyes closed 2 s   -> DROWSY + beep  (company_settings.eye_closed_sec)
+EYE_CRITICAL_SEC = 3.5       # eyes closed 3.5 s -> CRITICAL
+BLINK_GAP_SEC = 0.3          # eyes must stay OPEN this long before the closure timer resets
+
+# ---- PERCLOS ----
+PERCLOS_WINDOW_SEC = 60.0    # look back 60 s
+PERCLOS_WARNING = 0.15       # eyes closed 15% of the time -> WARNING
+PERCLOS_DROWSY = 0.30        # eyes closed 30% of the time -> DROWSY
+PERCLOS_DROWSY_OFF = 0.25    # ...and it stays DROWSY until PERCLOS drops below 25%
+                             # (stops the same alarm firing again and again around 30%)
+PERCLOS_MIN_FILL = 0.5       # need at least 30 s of data before trusting PERCLOS
+
+# ---- Mouth / yawn ----
+MAR_THRESHOLD = 0.5          # mouth opened wide (tune: print MAR while yawning vs talking)
+YAWN_MIN_SEC = 1.0           # wide open for 1 s = yawn (talking is shorter)
+YAWN_SHOW_SEC = 3.0          # each yawn shows WARNING for 3 s
+MOUTH_GAP_SEC = 0.3
+YAWN_WINDOW_SEC = 300.0      # count yawns in the last 5 minutes
+YAWNS_FOR_WARNING = 3        # 3 yawns in 5 min -> WARNING
+
+# ---- Head (all compared with the driver's calibrated normal pose) ----
+PITCH_THRESHOLD = 20.0       # degrees DOWN  (nodding forward)
+HEAD_BACK_THRESHOLD = 20.0   # degrees UP    (head falling back on the seat)
+ROLL_THRESHOLD = 25.0        # degrees to either SIDE (head falling on the shoulder)
+HEAD_WARNING_SEC = 1.5
+HEAD_DROWSY_SEC = 2.5
+HEAD_CRITICAL_SEC = 4.0
+HEAD_GAP_SEC = 0.3
+# +1 means "bigger pitch = head lower". Check once: print pitch, look down, it should go UP.
+HEAD_DOWN_SIGN = +1
+
+BEEP_COOLDOWN_SEC = 1.5      # the alarm sound repeats every 1.5 s while DROWSY / CRITICAL
+
+# ---- Alarm sound ----
+# A loud alarm WAV is generated by the code (no file to download). Louder than
+# winsound.Beep because: square wave (not a soft sine), full volume, and 2.5-3.2 kHz,
+# where the human ear is most sensitive. To use your own sound instead, put the
+# path of a .wav file in ALARM_SOUND_FILE.
+ALARM_SOUND_FILE = None      # None = use the generated alarm below
+ALARM_FREQS_HZ = (2500, 3200)  # two tones, alternating (like a siren / alarm clock)
+ALARM_PULSE_SEC = 0.12       # each tone
+ALARM_GAP_SEC = 0.04         # silence between tones
+ALARM_PULSES = 4             # 4 pulses = ~0.65 s of sound
+ALARM_VOLUME = 1.0           # 0.0 - 1.0 (of the Windows volume)
+
+# ---- Face lost ----
+FACE_LOST_GRACE_SEC = 0.5    # MediaPipe missing a few frames does NOT reset the timers
+FACE_LOST_WARNING_SEC = 2.0  # no face for 2 s while driving normally -> WARNING
+FACE_LOST_DROWSY_SEC = 5.0   # no face for 5 s -> DROWSY + beep (eyes off the road too long)
+# If the face disappears WHILE the head is tilting or the eyes are closed (1 s+),
+# the head probably fell out of view: that episode keeps counting (see face_lost()).
+
+# =============================================================================
+# LANDMARKS (MediaPipe Face Mesh indices)
+# =============================================================================
+LEFT_EYE = [362, 385, 387, 263, 373, 380]
+RIGHT_EYE = [33, 160, 158, 133, 153, 144]
+
+# Mouth: [left corner, right corner, then 3 (top, bottom) pairs of the inner lips]
+MOUTH = [61, 291, 81, 178, 13, 14, 311, 402]
+
+POSE_IDS = [1, 152, 263, 33, 287, 57]  # nose, chin, eye corners, mouth corners
+
+# Generic 3D face (mm) in the SAME axes as the image: x right, y DOWN, z away from camera.
+# Step 5 used y UP, which is why pitch came out near +-180 when the head was straight.
+MODEL_POINTS_3D = np.array([
+    (0.0, 0.0, 0.0),          # nose tip
+    (0.0, 63.6, 12.5),        # chin
+    (-43.3, -32.7, 26.0),     # left eye corner
+    (43.3, -32.7, 26.0),      # right eye corner
+    (-28.9, 28.9, 24.1),      # left mouth corner
+    (28.9, 28.9, 24.1),       # right mouth corner
+], dtype=np.float64)
+
+
+# =============================================================================
+# MEASUREMENTS (pure math, easy to test)
+# =============================================================================
+def to_pixels(landmarks, indices, frame_w, frame_h):
+    return np.array([(landmarks[i].x * frame_w, landmarks[i].y * frame_h) for i in indices])
+
+
+def eye_aspect_ratio(pts):
+    """pts = 6 eye points (corner, top1, top2, corner, bottom2, bottom1)."""
+    vertical_1 = np.linalg.norm(pts[1] - pts[5])
+    vertical_2 = np.linalg.norm(pts[2] - pts[4])
+    horizontal = np.linalg.norm(pts[0] - pts[3])
+    if horizontal == 0:
+        return 0.0
+    return (vertical_1 + vertical_2) / (2.0 * horizontal)
+
+
+def mouth_aspect_ratio(pts):
+    """pts = 8 mouth points in the MOUTH order. ~0.0 closed, ~0.3 talking, >0.6 yawning."""
+    horizontal = np.linalg.norm(pts[0] - pts[1])
+    if horizontal == 0:
+        return 0.0
+    vertical = (np.linalg.norm(pts[2] - pts[3]) +
+                np.linalg.norm(pts[4] - pts[5]) +
+                np.linalg.norm(pts[6] - pts[7])) / 3.0
+    return vertical / horizontal
+
+
+def normalize_angle(angle):
+    """Keep an angle in [-90, 90]. Safety net: 178 -> -2, -175 -> 5."""
+    if angle > 90:
+        angle -= 180
+    elif angle < -90:
+        angle += 180
+    return angle
+
+
+def estimate_head_pose(image_points, frame_w, frame_h):
+    """image_points = 6 pixel points in POSE_IDS order. Returns (pitch, yaw, roll) in degrees."""
+    focal_length = frame_w
+    camera_matrix = np.array([
+        [focal_length, 0, frame_w / 2],
+        [0, focal_length, frame_h / 2],
+        [0, 0, 1],
+    ], dtype=np.float64)
+    dist_coeffs = np.zeros((4, 1))
+
+    success, rotation_vec, _ = cv2.solvePnP(
+        MODEL_POINTS_3D, np.asarray(image_points, dtype=np.float64),
+        camera_matrix, dist_coeffs, flags=cv2.SOLVEPNP_ITERATIVE)
+    if not success:
+        return None
+
+    rotation_mat, _ = cv2.Rodrigues(rotation_vec)
+    pose_mat = cv2.hconcat((rotation_mat, np.zeros((3, 1))))
+    euler = cv2.decomposeProjectionMatrix(pose_mat)[6]
+    pitch, yaw, roll = (normalize_angle(float(a)) for a in euler.flatten())
+    return pitch, yaw, roll
+
+
+def check_position(box, frame_w, frame_h, pitch, yaw, roll):
+    """
+    Is the driver inside the calibration guide, at the right angle?
+    box = face box in pixels (x1, y1, x2, y2). Returns a list of hints
+    to show on screen; an EMPTY list means "in position".
+    The preview is mirrored, so "move right" moves the face to the right on screen.
+    """
+    hints = []
+    x1, y1, x2, y2 = box
+    face_w = (x2 - x1) / frame_w
+    cx, cy = (x1 + x2) / 2 / frame_w, (y1 + y2) / 2 / frame_h
+
+    if face_w < FACE_MIN_WIDTH:
+        hints.append("Move closer to the camera")
+    elif face_w > FACE_MAX_WIDTH:
+        hints.append("Move back from the camera")
+
+    if cx < GUIDE_CENTER[0] - GUIDE_CENTER_TOL:
+        hints.append("Move right")
+    elif cx > GUIDE_CENTER[0] + GUIDE_CENTER_TOL:
+        hints.append("Move left")
+    if cy < GUIDE_CENTER[1] - GUIDE_CENTER_TOL:
+        hints.append("Move down a little")
+    elif cy > GUIDE_CENTER[1] + GUIDE_CENTER_TOL:
+        hints.append("Move up a little")
+
+    if pitch is None:
+        hints.append("Look straight at the camera")
+        return hints
+    down = (pitch - TARGET_PITCH) * HEAD_DOWN_SIGN
+    if down > PITCH_TOL:
+        hints.append("Raise your head")
+    elif down < -PITCH_TOL:
+        hints.append("Lower your head")
+    if roll is not None and abs(roll) > ROLL_TOL:
+        hints.append("Keep your head straight")
+    if yaw is not None and abs(yaw) > YAW_TOL:
+        hints.append("Look straight at the camera")
+    return hints
+
+
+# =============================================================================
+# DRIVER PROFILE (saved once at registration, loaded on every drive)
+# =============================================================================
+def profile_path(driver_id, profiles_dir=PROFILES_DIR):
+    safe_id = "".join(ch for ch in str(driver_id) if ch.isalnum() or ch in "-_") or "driver"
+    return os.path.join(profiles_dir, f"{safe_id}.json")
+
+
+def save_profile(driver_id, profile, profiles_dir=PROFILES_DIR):
+    """Writes the profile as JSON. In the real app this goes to the backend (drivers table)."""
+    os.makedirs(profiles_dir, exist_ok=True)
+    data = dict(profile, driver_id=driver_id,
+                calibrated_at=datetime.now().isoformat(timespec="seconds"))
+    path = profile_path(driver_id, profiles_dir)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    return path
+
+
+def load_profile(driver_id, profiles_dir=PROFILES_DIR):
+    """Returns the saved profile dict, or None if this driver was never calibrated
+    (or the file is broken)."""
+    path = profile_path(driver_id, profiles_dir)
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        for key in ("ear_threshold", "baseline_ear", "baseline_pitch", "baseline_roll"):
+            float(data[key])
+        return data
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+# =============================================================================
+# TIMERS
+# =============================================================================
+class SustainedTimer:
+    """
+    Measures how long a condition has been true, in seconds.
+    Short interruptions (shorter than gap_sec) are ignored, so a quick
+    eye flicker in the middle of a long closure does NOT restart the count.
+    """
+
+    def __init__(self, gap_sec):
+        self.gap_sec = gap_sec
+        self.start = None
+        self.last_true = None
+        self.finished_duration = None   # set for one update when an episode ends
+        self.finished_start = None
+        self.active = False             # condition true on the last update (False = in a gap)
+
+    def update(self, active, t):
+        self.finished_duration = None
+        self.finished_start = None
+        self.active = active
+        if active:
+            if self.start is None:
+                self.start = t
+            self.last_true = t
+        elif self.start is not None and t - self.last_true >= self.gap_sec:
+            self.finished_duration = self.last_true - self.start
+            self.finished_start = self.start
+            self.start = None
+            self.last_true = None
+        return self.duration(t)
+
+    def duration(self, t):
+        """Seconds the condition has been true. During a short gap (eyes open for
+        a moment) the count is FROZEN, not growing: otherwise a 1.8 s closure
+        would reach 2.0 s while the eyes are already open and fire a false alarm.
+        If the condition comes back within gap_sec, the count continues from start."""
+        if self.start is None:
+            return 0.0
+        return (t if self.active else self.last_true) - self.start
+
+    def reset(self):
+        self.__init__(self.gap_sec)
+
+
+class Calibrator:
+    """
+    Collects EAR + pitch + roll for CALIBRATION_SEC and returns the driver's normal values.
+    Only time spent IN POSITION counts: when the driver leaves the guide frame (or the
+    face is lost) call pause(), and the progress waits until he is back.
+    """
+
+    def __init__(self):
+        self.collected_sec = 0.0
+        self.last_t = None
+        self.ears = []
+        self.pitches = []
+        self.rolls = []
+
+    def add(self, ear, pitch, roll, t):
+        if self.last_t is not None:
+            self.collected_sec += min(t - self.last_t, CALIBRATION_MAX_FRAME_GAP)
+        self.last_t = t
+        self.ears.append(ear)
+        # Skip frames where solvePnP failed, so fake 0.0 values do not pull the median
+        if pitch is not None:
+            self.pitches.append(pitch)
+        if roll is not None:
+            self.rolls.append(roll)
+
+    def pause(self):
+        """Driver out of position: the time until he is back does not count."""
+        self.last_t = None
+
+    def progress(self, t=None):
+        return min(1.0, self.collected_sec / CALIBRATION_SEC)
+
+    def result(self):
+        """Returns (ear_threshold, baseline_ear, baseline_pitch, baseline_roll)."""
+        if len(self.ears) < MIN_CALIBRATION_SAMPLES:
+            print("Calibration: not enough samples, using default threshold.")
+            return DEFAULT_EAR_THRESHOLD, None, 0.0, 0.0
+        baseline_ear = statistics.median(self.ears)      # median ignores blinks
+        baseline_pitch = statistics.median(self.pitches) if self.pitches else 0.0
+        baseline_roll = statistics.median(self.rolls) if self.rolls else 0.0
+        threshold = baseline_ear * EAR_RATIO
+        threshold = max(MIN_EAR_THRESHOLD, min(MAX_EAR_THRESHOLD, threshold))
+        return threshold, baseline_ear, baseline_pitch, baseline_roll
+
+
+# =============================================================================
+# THE DETECTOR (all the rules live here)
+# =============================================================================
+ALERT, WARNING, DROWSY, CRITICAL, CALIBRATING = "ALERT", "WARNING", "DROWSY", "CRITICAL", "CALIBRATING"
+LEVEL = {ALERT: 0, WARNING: 1, DROWSY: 2, CRITICAL: 3}
+
+
+class DrowsinessDetector:
+    def __init__(self):
+        # Session history: kept when the driver presses "c" to recalibrate
+        self.events = []                 # finished events, like the risk_events table
+        self.alarm_latencies = []        # seconds between "rule met" and the beep
+        self.recalibrate()
+
+    def recalibrate(self):
+        self.calibrator = Calibrator()
+        self.calibrated = False
+        self.ear_threshold = DEFAULT_EAR_THRESHOLD
+        self.baseline_ear = None
+        self.baseline_pitch = 0.0
+        self.baseline_roll = 0.0
+        self.head_direction = ""
+
+        self.eye_timer = SustainedTimer(BLINK_GAP_SEC)
+        self.head_timer = SustainedTimer(HEAD_GAP_SEC)
+        self.mouth_timer = SustainedTimer(MOUTH_GAP_SEC)
+        self.perclos_samples = deque()   # (time, eye_closed)
+        self.perclos_alarm = False       # PERCLOS DROWSY is on (hysteresis 30% on / 25% off)
+        self.head_dir_time = {}          # seconds per direction in the current head episode
+        self.last_frame_t = None
+        self.yawn_times = deque()
+        self.yawn_counted = False
+
+        self.state = CALIBRATING
+        self.reason = ""
+        self.perclos = 0.0
+        self.face_lost_since = None      # time the face disappeared (None = face visible)
+        self.lost_while_risky = False    # head tilting / eyes closed when the face disappeared
+
+    # ---- helpers ----
+    def _update_perclos(self, eye_closed, t):
+        self.perclos_samples.append((t, eye_closed))
+        while self.perclos_samples and t - self.perclos_samples[0][0] > PERCLOS_WINDOW_SEC:
+            self.perclos_samples.popleft()
+        covered = t - self.perclos_samples[0][0]
+        if covered < PERCLOS_WINDOW_SEC * PERCLOS_MIN_FILL:
+            return None                  # not enough history yet
+        closed = sum(1 for _, c in self.perclos_samples if c)
+        return closed / len(self.perclos_samples)
+
+    def _update_yawns(self, mouth_sec, t):
+        if mouth_sec >= YAWN_MIN_SEC and not self.yawn_counted:
+            self.yawn_times.append(t)
+            self.yawn_counted = True
+        if mouth_sec == 0.0:
+            self.yawn_counted = False
+        while self.yawn_times and t - self.yawn_times[0] > YAWN_WINDOW_SEC:
+            self.yawn_times.popleft()
+
+    def _main_head_direction(self):
+        """The direction the head spent the MOST time in during this episode
+        (the head can go to the side and then a bit back while falling)."""
+        if not self.head_dir_time:
+            return self.head_direction
+        return max(self.head_dir_time, key=self.head_dir_time.get)
+
+    def _log_finished_events(self, t):
+        checks = [
+            (self.eye_timer, "EYE_CLOSURE", EYE_CLOSED_SEC),
+            (self.head_timer, "HEAD_NOD", HEAD_DROWSY_SEC),
+            (self.mouth_timer, "YAWN", YAWN_MIN_SEC),
+        ]
+        for timer, event_type, min_sec in checks:
+            d = timer.finished_duration
+            if d is not None and d >= min_sec:
+                event = {"type": event_type, "start_time": round(timer.finished_start, 2),
+                         "duration_sec": round(d, 2)}
+                if event_type == "HEAD_NOD":
+                    event["direction"] = self._main_head_direction()
+                self.events.append(event)
+                print("EVENT:", event)
+        if self.head_timer.finished_duration is not None:
+            self.head_dir_time = {}      # head episode over: next one starts fresh
+
+    # ---- main entry point: call once per frame ----
+    def _head_direction(self, pitch, roll):
+        """Returns "down", "back", "to the side" or "" (head is normal)."""
+        if pitch is None:
+            return ""
+        down = (pitch - self.baseline_pitch) * HEAD_DOWN_SIGN
+        if down > PITCH_THRESHOLD:
+            return "down"
+        if -down > HEAD_BACK_THRESHOLD:
+            return "back"
+        if roll is not None and abs(roll - self.baseline_roll) > ROLL_THRESHOLD:
+            return "to the side"
+        return ""
+
+    # ---- driver profile ----
+    def profile(self):
+        """The calibrated values to save, or None if calibration failed / not done."""
+        if not self.calibrated or self.baseline_ear is None:
+            return None
+        return {"ear_threshold": round(self.ear_threshold, 4),
+                "baseline_ear": round(self.baseline_ear, 4),
+                "baseline_pitch": round(self.baseline_pitch, 2),
+                "baseline_roll": round(self.baseline_roll, 2)}
+
+    def load_profile(self, profile):
+        """Use a saved profile: no calibration needed, detection starts right away."""
+        self.recalibrate()
+        self.ear_threshold = float(profile["ear_threshold"])
+        self.baseline_ear = float(profile["baseline_ear"])
+        self.baseline_pitch = float(profile["baseline_pitch"])
+        self.baseline_roll = float(profile["baseline_roll"])
+        self.calibrated = True
+        self.state = ALERT
+
+    def update(self, ear, mar, pitch, t, roll=0.0, in_position=True):
+        """
+        ear, mar: floats. pitch, roll: degrees (or None). t: time in seconds.
+        in_position: only used during calibration (see check_position()).
+        Returns the state.
+        """
+        self.face_lost_since = None
+        if not self.calibrated:
+            if not in_position:
+                self.calibrator.pause()
+                self.state = CALIBRATING
+                return self.state
+            self.calibrator.add(ear, pitch, roll, t)
+            if self.calibrator.progress(t) < 1.0:
+                self.state = CALIBRATING
+                return self.state
+            (self.ear_threshold, self.baseline_ear,
+             self.baseline_pitch, self.baseline_roll) = self.calibrator.result()
+            self.calibrated = True
+            normal_ear = "n/a" if self.baseline_ear is None else f"{self.baseline_ear:.3f}"
+            print(f"Calibration done: normal EAR={normal_ear}, threshold={self.ear_threshold:.3f}, "
+                  f"normal pitch={self.baseline_pitch:.1f}, normal roll={self.baseline_roll:.1f}")
+
+        eye_closed = ear < self.ear_threshold
+        direction = self._head_direction(pitch, roll)
+        head_down = direction != ""          # down, back or to the side
+        frame_dt = 0.0 if self.last_frame_t is None else min(t - self.last_frame_t, 0.2)
+        self.last_frame_t = t
+        if head_down:
+            self.head_direction = direction
+            self.head_dir_time[direction] = self.head_dir_time.get(direction, 0.0) + max(frame_dt, 1e-3)
+        mouth_open = mar > MAR_THRESHOLD
+
+        eye_sec = self.eye_timer.update(eye_closed, t)
+        head_sec = self.head_timer.update(head_down, t)
+        mouth_sec = self.mouth_timer.update(mouth_open, t)
+        perclos = self._update_perclos(eye_closed, t)
+        self.perclos = perclos or 0.0
+        self._update_yawns(mouth_sec, t)
+        self._log_finished_events(t)
+
+        candidates = self._rule_candidates(eye_sec, head_sec, perclos, t)
+        return self._set_state(candidates, t)
+
+    def _rule_candidates(self, eye_sec, head_sec, perclos, t):
+        """Each rule gives a level; the highest one wins.
+        Each candidate: (level, reason, time the rule became true or None)."""
+        candidates = [(ALERT, "", None)]
+        if eye_sec >= EYE_CRITICAL_SEC:
+            candidates.append((CRITICAL, f"eyes closed {eye_sec:.1f}s", self.eye_timer.start + EYE_CRITICAL_SEC))
+        elif eye_sec >= EYE_CLOSED_SEC:
+            candidates.append((DROWSY, f"eyes closed {eye_sec:.1f}s", self.eye_timer.start + EYE_CLOSED_SEC))
+        elif eye_sec >= EYE_WARNING_SEC:
+            candidates.append((WARNING, f"eyes closed {eye_sec:.1f}s", None))
+
+        head_dir = self._main_head_direction()
+        if head_sec >= HEAD_CRITICAL_SEC:
+            candidates.append((CRITICAL, f"head {head_dir} {head_sec:.1f}s", self.head_timer.start + HEAD_CRITICAL_SEC))
+        elif head_sec >= HEAD_DROWSY_SEC:
+            candidates.append((DROWSY, f"head {head_dir} {head_sec:.1f}s", self.head_timer.start + HEAD_DROWSY_SEC))
+        elif head_sec >= HEAD_WARNING_SEC:
+            candidates.append((WARNING, f"head {head_dir} {head_sec:.1f}s", None))
+
+        if perclos is not None:
+            if perclos >= PERCLOS_DROWSY:
+                self.perclos_alarm = True
+            elif perclos < PERCLOS_DROWSY_OFF:
+                self.perclos_alarm = False
+            if self.perclos_alarm:
+                candidates.append((DROWSY, f"PERCLOS {perclos:.0%}", t))
+            elif perclos >= PERCLOS_WARNING:
+                candidates.append((WARNING, f"PERCLOS {perclos:.0%}", None))
+
+        if len(self.yawn_times) >= YAWNS_FOR_WARNING:
+            candidates.append((WARNING, f"{len(self.yawn_times)} yawns in 5 min", None))
+        elif self.yawn_times and t - self.yawn_times[-1] <= YAWN_SHOW_SEC:
+            candidates.append((WARNING, "yawn", None))
+        return candidates
+
+    def _set_state(self, candidates, t, note=""):
+        new_state, reason, rule_time = max(candidates, key=lambda c: LEVEL[c[0]])
+        if reason and note:
+            reason += note
+
+        # Alarm latency: time between the rule being met and us raising the alarm (NFR3: < 2 s)
+        old_level = LEVEL.get(self.state, 0)
+        if LEVEL[new_state] >= LEVEL[DROWSY] and LEVEL[new_state] > old_level and rule_time is not None:
+            latency = t - rule_time
+            self.alarm_latencies.append(latency)
+            print(f"ALARM {new_state}: {reason} (fired {latency * 1000:.0f} ms after the rule was met)")
+
+        self.state, self.reason = new_state, reason
+        return self.state
+
+    def face_lost(self, t):
+        """
+        No face this frame. Returns the state.
+
+        * Face vanished WHILE the head was tilting or the eyes were closed (1 s+):
+          the head most likely fell forward out of the camera view, so the episode
+          CONTINUES and keeps escalating (head: DROWSY 2.5 s, CRITICAL 4 s;
+          eyes: DROWSY 2 s, CRITICAL 3.5 s). The alarm does not disappear.
+        * Face vanished while driving normally (looking over the shoulder, a hand
+          in front of the camera...): a short drop-out (< FACE_LOST_GRACE_SEC) is
+          ignored; after that the timers reset; WARNING after FACE_LOST_WARNING_SEC
+          and DROWSY + beep after FACE_LOST_DROWSY_SEC (eyes off the road too long).
+        """
+        if self.face_lost_since is None:
+            self.face_lost_since = t
+            self.lost_while_risky = (self.head_timer.start is not None or
+                                     self.eye_timer.duration(t) >= EYE_WARNING_SEC)
+        lost_sec = t - self.face_lost_since
+        frame_dt = 0.0 if self.last_frame_t is None else min(t - self.last_frame_t, 0.2)
+        self.last_frame_t = t
+
+        if not self.calibrated:
+            self.calibrator.pause()
+            self.state, self.reason = CALIBRATING, ""
+            return self.state
+
+        if self.lost_while_risky:
+            if self.head_timer.start is not None and self.head_direction:
+                # We can't see the head now, but it most likely kept going the way it was
+                # going when the face left: give the out-of-view time to that direction.
+                self.head_dir_time[self.head_direction] = (
+                    self.head_dir_time.get(self.head_direction, 0.0) + frame_dt)
+            head_sec = self.head_timer.update(True, t) if self.head_timer.start is not None else 0.0
+            eye_sec = self.eye_timer.update(True, t) if self.eye_timer.start is not None else 0.0
+            return self._set_state(self._rule_candidates(eye_sec, head_sec, None, t), t,
+                                   note=" (face out of view)")
+
+        if lost_sec < FACE_LOST_GRACE_SEC:
+            return self.state            # MediaPipe missed a few frames: keep everything as is
+
+        for timer in (self.eye_timer, self.head_timer, self.mouth_timer):
+            if timer.start is not None:
+                timer.finished_duration = timer.last_true - timer.start
+                timer.finished_start = timer.start
+            else:
+                timer.finished_duration = None
+        self._log_finished_events(t)
+        self.eye_timer.reset()
+        self.head_timer.reset()
+        self.mouth_timer.reset()
+
+        candidates = [(ALERT, "", None)]
+        if lost_sec >= FACE_LOST_DROWSY_SEC:
+            candidates.append((DROWSY, f"no face {lost_sec:.1f}s",
+                               self.face_lost_since + FACE_LOST_DROWSY_SEC))
+        elif lost_sec >= FACE_LOST_WARNING_SEC:
+            candidates.append((WARNING, f"no face {lost_sec:.1f}s", None))
+        return self._set_state(candidates, t)
+
+    def should_beep(self):
+        return self.state in (DROWSY, CRITICAL)
+
+
+# =============================================================================
+# CAMERA LOOP
+# =============================================================================
+# Colors are BGR (OpenCV order)
+GREEN, YELLOW, RED, BLUE = (0, 200, 0), (0, 215, 255), (0, 0, 255), (255, 170, 0)
+
+STATE_COLORS = {
+    ALERT: GREEN,
+    WARNING: YELLOW,
+    DROWSY: RED,
+    CRITICAL: RED,
+    CALIBRATING: BLUE,
+}
+
+# Text written on the box around the face
+STATE_LABELS = {
+    ALERT: "SAFE",
+    WARNING: "WARNING",
+    DROWSY: "WAKE UP!",
+    CRITICAL: "WAKE UP!",
+    CALIBRATING: "CALIBRATING",
+}
+
+
+def face_box(points, frame_w, frame_h, pad=0.1):
+    """Box around all face points (pixels), with 10% padding, kept inside the frame."""
+    x1, y1 = points.min(axis=0)
+    x2, y2 = points.max(axis=0)
+    pad_x, pad_y = (x2 - x1) * pad, (y2 - y1) * pad
+    x1 = int(max(0, x1 - pad_x))
+    y1 = int(max(0, y1 - pad_y))
+    x2 = int(min(frame_w - 1, x2 + pad_x))
+    y2 = int(min(frame_h - 1, y2 + pad_y))
+    return x1, y1, x2, y2
+
+
+class FaceLock:
+    """
+    "Target lock" look: when a face appears, the box starts 60% bigger and
+    shrinks onto the face in LOCK_SEC. The box is also smoothed so it does not shake.
+    """
+    LOCK_SEC = 0.6
+    SMOOTH = 0.5          # 0 = frozen, 1 = no smoothing
+
+    def __init__(self):
+        self.lock_start = None
+        self.box = None
+
+    def update(self, box, t):
+        if self.box is None:
+            self.lock_start = t
+            self.box = np.array(box, dtype=float)
+        else:
+            self.box += (np.array(box, dtype=float) - self.box) * self.SMOOTH
+        progress = min(1.0, (t - self.lock_start) / self.LOCK_SEC)
+        scale = 1.0 + 0.6 * (1.0 - progress) ** 2       # 1.6 -> 1.0, slowing down at the end
+        x1, y1, x2, y2 = self.box
+        cx, cy, hw, hh = (x1 + x2) / 2, (y1 + y2) / 2, (x2 - x1) / 2 * scale, (y2 - y1) / 2 * scale
+        return (int(cx - hw), int(cy - hh), int(cx + hw), int(cy + hh)), progress >= 1.0
+
+    def lost(self):
+        self.box = None
+
+
+def draw_corners(frame, box, color, length_ratio=0.2, thick=3):
+    """Only the 4 corners of the box, as L shapes, plus a thin full outline."""
+    x1, y1, x2, y2 = box
+    L = int(min(x2 - x1, y2 - y1) * length_ratio)
+    cv2.rectangle(frame, (x1, y1), (x2, y2), color, 1)
+    for (cx, cy, dx, dy) in [(x1, y1, 1, 1), (x2, y1, -1, 1), (x1, y2, 1, -1), (x2, y2, -1, -1)]:
+        cv2.line(frame, (cx, cy), (cx + dx * L, cy), color, thick)
+        cv2.line(frame, (cx, cy), (cx, cy + dy * L), color, thick)
+
+
+def draw_face_box(frame, box, state, info_lines=(), locked=True):
+    """
+    Corner-style box around the face, with an info panel under it.
+    info_lines = extra text lines (EAR, timers...). While not locked yet, shows "LOCKING...".
+    """
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = box
+    color = STATE_COLORS[state]
+    draw_corners(frame, box, color)
+
+    # info panel under the box: dark see-through background + colored stripe on the left
+    font = cv2.FONT_HERSHEY_PLAIN
+    title = STATE_LABELS[state] if locked else "LOCKING..."
+    lines = [(title, 1.6, 2)] + [(text, 1.0, 1) for text in (info_lines if locked else ())]
+    sizes = [cv2.getTextSize(text, font, sc, th)[0] for text, sc, th in lines]
+    panel_w = max(x2 - x1, max(sw for sw, _ in sizes) + 22)
+    panel_h = sum(sh + 10 for _, sh in sizes) + 8
+    px1 = max(0, min(x1, w - panel_w - 1))
+    py1 = y2 + 8 if y2 + 8 + panel_h < h else max(0, y1 - panel_h - 8)   # under, or above if no room
+    px2, py2 = px1 + panel_w, py1 + panel_h
+
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (px1, py1), (px2, py2), (20, 20, 20), -1)
+    cv2.addWeighted(overlay, 0.6, frame, 0.4, 0, dst=frame)
+    cv2.rectangle(frame, (px1, py1), (px1 + 5, py2), color, -1)
+    cv2.rectangle(frame, (px1, py1), (px2, py2), color, 1)
+
+    y = py1 + 6
+    for (text, sc, th), (_, sh) in zip(lines, sizes):
+        y += sh + 10
+        cv2.putText(frame, text, (px1 + 14, y - 4), font, sc,
+                    color if th == 2 else (230, 230, 230), th, cv2.LINE_AA)
+
+
+def make_alarm_wav(path, freqs=ALARM_FREQS_HZ, pulse_sec=ALARM_PULSE_SEC, gap_sec=ALARM_GAP_SEC,
+                   pulses=ALARM_PULSES, volume=ALARM_VOLUME, sample_rate=44100):
+    """Writes a loud two-tone alarm as a 16-bit mono WAV file. Returns the path."""
+    chunks = []
+    fade = int(sample_rate * 0.004)          # 4 ms fade in/out: no "click" at each pulse
+    for i in range(pulses):
+        n = int(sample_rate * pulse_sec)
+        tt = np.arange(n) / sample_rate
+        tone = np.sign(np.sin(2 * np.pi * freqs[i % len(freqs)] * tt))   # square wave = loud
+        envelope = np.ones(n)
+        envelope[:fade] = np.linspace(0.0, 1.0, fade)
+        envelope[-fade:] = np.linspace(1.0, 0.0, fade)
+        chunks += [tone * envelope, np.zeros(int(sample_rate * gap_sec))]
+    samples = np.concatenate(chunks) * max(0.0, min(1.0, volume)) * 0.95 * 32767
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with wave.open(path, "wb") as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(sample_rate)
+        f.writeframes(samples.astype(np.int16).tobytes())
+    return path
+
+
+def prepare_alarm_sound():
+    """The .wav to play: ALARM_SOUND_FILE if set, otherwise a freshly generated alarm."""
+    if ALARM_SOUND_FILE:
+        if os.path.isfile(ALARM_SOUND_FILE):
+            return ALARM_SOUND_FILE
+        print(f"Alarm sound file not found: {ALARM_SOUND_FILE} -> using the generated alarm")
+    folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sounds")
+    try:
+        return make_alarm_wav(os.path.join(folder, "alarm_generated.wav"))
+    except OSError as e:
+        print(f"Could not create the alarm sound ({e}) -> using a simple beep")
+        return None
+
+
+def beep(sound_file=None):
+    """Plays the alarm WITHOUT blocking the video (SND_ASYNC returns immediately)."""
+    try:
+        import winsound
+    except ImportError:                      # not Windows
+        print(chr(7), end="", flush=True)
+        return
+    if sound_file:
+        try:
+            winsound.PlaySound(sound_file, winsound.SND_FILENAME | winsound.SND_ASYNC)
+            return
+        except RuntimeError:
+            pass                             # no sound device / bad file -> simple beep
+    threading.Thread(target=winsound.Beep, args=(2500, 400), daemon=True).start()
+
+
+def put(frame, text, y, color=(255, 255, 255), scale=0.6, thick=2):
+    cv2.putText(frame, text, (20, y), cv2.FONT_HERSHEY_SIMPLEX, scale, color, thick)
+
+
+def draw_guide(frame, in_position, hints, progress):
+    """Calibration guide: the oval the driver must put his face in, + what to fix."""
+    h, w = frame.shape[:2]
+    center = (int(GUIDE_CENTER[0] * w), int(GUIDE_CENTER[1] * h))
+    half_w = int((FACE_MIN_WIDTH + FACE_MAX_WIDTH) / 2 * w / 2)
+    axes = (half_w, int(half_w * 1.35))
+    color = GREEN if in_position else RED
+    cv2.ellipse(frame, center, axes, 0, 0, 360, color, 2, cv2.LINE_AA)
+    # progress arc around the oval: fills up while the driver stays in position
+    if progress > 0:
+        cv2.ellipse(frame, center, (axes[0] + 8, axes[1] + 8), -90, 0, int(360 * progress),
+                    GREEN, 4, cv2.LINE_AA)
+    lines = ["IN POSITION - hold still, eyes open"] if in_position else hints
+    y = h - 20 - 30 * (len(lines) - 1)
+    for text in lines:
+        put(frame, text, y, color, 0.8, 2)
+        y += 30
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Drive Guard drowsiness detection")
+    parser.add_argument("--driver", default=DEFAULT_DRIVER_ID,
+                        help="driver id; the calibration profile is saved per driver")
+    parser.add_argument("--recalibrate", action="store_true",
+                        help="ignore the saved profile and calibrate again")
+    args = parser.parse_args()
+
+    import mediapipe as mp
+
+    face_mesh = mp.solutions.face_mesh.FaceMesh(
+        max_num_faces=1, refine_landmarks=True,
+        min_detection_confidence=0.5, min_tracking_confidence=0.5)
+
+    cap = cv2.VideoCapture(0)
+    if not cap.isOpened():
+        print("ERROR: Could not open camera.")
+        face_mesh.close()
+        return
+
+    detector = DrowsinessDetector()
+    profile = None if args.recalibrate else load_profile(args.driver)
+    if profile:
+        detector.load_profile(profile)
+        print(f"Driver '{args.driver}': loaded profile from {profile_path(args.driver)} "
+              f"(calibrated {profile.get('calibrated_at', '?')}). No calibration needed.")
+    else:
+        print(f"Driver '{args.driver}': no saved profile -> first-time calibration. "
+              f"Put your face inside the oval, look at the camera, eyes open.")
+    print("Keys: q = quit, c = calibrate again (overwrites the profile)")
+
+    face_lock = FaceLock()
+    window = "Step 6 - Drive Guard drowsiness"
+    try:
+        run_loop(cap, face_mesh, detector, face_lock, window, args.driver)
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
+        face_mesh.close()
+
+    if detector.alarm_latencies:
+        print(f"Alarm latency: max {max(detector.alarm_latencies) * 1000:.0f} ms "
+              f"over {len(detector.alarm_latencies)} alarms (target < 2000 ms)")
+    print(f"Events this session: {len(detector.events)}")
+
+
+def run_loop(cap, face_mesh, detector, face_lock, window, driver_id):
+    last_beep = 0.0
+    alarm_sound = prepare_alarm_sound()
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        t = time.monotonic()
+
+        frame = cv2.flip(frame, 1)
+        h, w = frame.shape[:2]
+        results = face_mesh.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        was_calibrated = detector.calibrated
+        hints, in_position = ["Put your face inside the oval"], False
+
+        if results.multi_face_landmarks:
+            lm = results.multi_face_landmarks[0].landmark
+            ear = (eye_aspect_ratio(to_pixels(lm, LEFT_EYE, w, h)) +
+                   eye_aspect_ratio(to_pixels(lm, RIGHT_EYE, w, h))) / 2.0
+            mar = mouth_aspect_ratio(to_pixels(lm, MOUTH, w, h))
+            pose = estimate_head_pose(to_pixels(lm, POSE_IDS, w, h), w, h)
+            pitch, yaw, roll = pose if pose else (None, None, None)
+
+            all_points = np.array([(p.x * w, p.y * h) for p in lm])
+            if not detector.calibrated:
+                hints = check_position(face_box(all_points, w, h, pad=0.0), w, h, pitch, yaw, roll)
+                in_position = not hints
+            state = detector.update(ear, mar, pitch, t, roll, in_position)
+
+            shown_box, locked = face_lock.update(face_box(all_points, w, h), t)
+            direction = detector.head_direction if detector.head_timer.duration(t) > 0 else "OK"
+            info = [
+                f"EAR {ear:.2f}   EYES CLOSED {detector.eye_timer.duration(t):.1f}s",
+                f"HEAD {direction.upper()}   MAR {mar:.2f}",
+                f"PERCLOS {detector.perclos:.0%}   YAWNS {len(detector.yawn_times)}",
+            ]
+            draw_face_box(frame, shown_box, state, info, locked)
+
+            roll_text = "None" if roll is None else f"{roll:.1f}"
+            put(frame, f"EAR: {ear:.3f} (thr {detector.ear_threshold:.3f})   MAR: {mar:.2f}", 30)
+            put(frame, f"Pitch: {pitch if pitch is None else round(pitch, 1)} "
+                       f"(normal {detector.baseline_pitch:.1f})   Roll: {roll_text} "
+                       f"(normal {detector.baseline_roll:.1f})", 55)
+            put(frame, f"Eyes closed: {detector.eye_timer.duration(t):.1f}s   "
+                       f"Head tilted: {detector.head_timer.duration(t):.1f}s", 80)
+            yawning = "  YAWNING..." if mar > MAR_THRESHOLD else ""
+            put(frame, f"PERCLOS: {detector.perclos:.0%}   Yawns (5 min): {len(detector.yawn_times)}{yawning}", 105)
+        else:
+            state = detector.face_lost(t)
+            face_lock.lost()
+            put(frame, "No face detected", 40, (0, 0, 255), 0.8)
+
+        # Calibration just finished on this frame -> save the driver's profile once
+        if detector.calibrated and not was_calibrated:
+            profile = detector.profile()
+            if profile:
+                print(f"Profile saved: {save_profile(driver_id, profile)}")
+            else:
+                print("Calibration failed: profile NOT saved. Press c to try again.")
+
+        # State line + alarm: also when the face is gone (head fell out of view)
+        color = STATE_COLORS[state]
+        if state == CALIBRATING:
+            progress = detector.calibrator.progress(t)
+            put(frame, f"CALIBRATING {progress:.0%}", 145, color, 0.8, 2)
+            draw_guide(frame, in_position, hints, progress)
+        elif state != ALERT or results.multi_face_landmarks:
+            put(frame, f"STATE: {state}  {detector.reason}", 145, color, 0.9, 3)
+
+        if detector.should_beep():
+            cv2.rectangle(frame, (0, 0), (w - 1, h - 1), color, 10)
+            if t - last_beep > BEEP_COOLDOWN_SEC:
+                beep(alarm_sound)
+                last_beep = t
+
+        cv2.imshow(window, frame)
+        key = cv2.waitKey(1) & 0xFF
+        if key in (ord('q'), ord('Q')):
+            break
+        if key in (ord('c'), ord('C')):
+            detector.recalibrate()
+            print("Calibrating again: put your face inside the oval...")
+        # The window's X button: without this check the loop keeps running forever
+        if cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
+            break
+
+
+if __name__ == "__main__":
+    main()

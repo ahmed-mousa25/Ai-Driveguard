@@ -1,0 +1,82 @@
+{
+    "phone_1.jpg": {
+        "x": 229,
+        "y": 149,
+        "width": 32,
+        "height": 97,
+        "image_width": 640,
+        "image_height": 480
+    },
+    "phone_10.jpg": {
+        "x": 464,
+        "y": 235,
+        "width": 121,
+        "height": 80,
+        "image_width": 640,
+        "image_height": 480
+    },
+    "phone_2.jpg": {
+        "x": 230,
+        "y": 300,
+        "width": 124,
+        "height": 98,
+        "image_width": 640,
+        "image_height": 480
+    },
+    "phone_3.jpg": {
+        "x": 333,
+        "y": 364,
+        "width": 114,
+        "height": 92,
+        "image_width": 640,
+        "image_height": 480
+    },
+    "phone_4.jpg": {
+        "x": 0,
+        "y": 195,
+        "width": 125,
+        "height": 236,
+        "image_width": 640,
+        "image_height": 480
+    },
+    "phone_5.jpg": {
+        "x": 391,
+        "y": 99,
+        "width": 62,
+        "height": 87,
+        "image_width": 640,
+        "image_height": 480
+    },
+    "phone_6.jpg": {
+        "x": 533,
+        "y": 117,
+        "width": 64,
+        "height": 125,
+        "image_width": 640,
+        "image_height": 480
+    },
+    "phone_7.jpg": {
+        "x": 386,
+        "y": 128,
+        "width": 146,
+        "height": 251,
+        "image_width": 640,
+        "image_height": 480
+    },
+    "phone_8.jpg": {
+        "x": 207,
+        "y": 74,
+        "width": 51,
+        "height": 167,
+        "image_width": 640,
+        "image_height": 480
+    },
+    "phone_9.jpg": {
+        "x": 390,
+        "y": 96,
+        "width": 63,
+        "height": 80,
+        "image_width": 640,
+        "image_height": 480
+    }
+}

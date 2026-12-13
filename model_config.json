@@ -1,0 +1,15 @@
+{
+    "model_name": "DriverGuard",
+    "model_format": "TFLite",
+    "input_size": [
+        224,
+        224
+    ],
+    "input_channels": 3,
+    "input_dtype": "float32",
+    "classes": {
+        "0": "no_phone",
+        "1": "phone"
+    },
+    "threshold": 0.3785
+}
